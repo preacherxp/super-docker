@@ -2,6 +2,7 @@
 name = "super-docker"
 version = "0.1.2"
 edition = "2024"
+license = "MIT"
 
 [dependencies]
 crossterm = "0.29.0"

@@ -77,3 +77,7 @@ cd website
 npm ci
 npm run dev
 ```
+
+## License
+
+[MIT](LICENSE)
