@@ -191,6 +191,7 @@ pub enum AppEvent {
     ComposeAvailable(bool),
     VolumeSizes(HashMap<String, i64>),
     Event(EventRow),
+    OomKilled(String),
 }
 
 /// Bounded producer used by every background task.  A bounded channel keeps a
@@ -390,8 +391,14 @@ pub struct App {
     /// Persistent user-operation history loaded when the overlay opens.
     pub operations: Vec<OperationRow>,
     pub operations_scroll: usize,
-    /// Containers the daemon reported an `oom` event for; cleared on `start`.
+    /// Containers the daemon reported as OOM killed, from an `oom` event or
+    /// `State.OOMKilled`; cleared on `start`.
     pub oom_ids: HashSet<String>,
+    /// OOM killed containers restarted into a restart loop. Each `start` resets
+    /// the daemon's flag, so this keeps the badge up while the loop lasts.
+    loop_oom_ids: HashSet<String>,
+    /// Exited containers already inspected for `State.OOMKilled`.
+    oom_checked: HashSet<String>,
     die_events: HashMap<String, VecDeque<i64>>,
 
     pub logs: VecDeque<LogEntry>,
@@ -401,6 +408,7 @@ pub struct App {
     pub logs_id: Option<String>,
     pub logs_members: Vec<String>,
     pub logs_handles: Vec<TaskHandle>,
+    inspect_refresh: Option<TaskHandle>,
     selection_sync_due: Option<Instant>,
     /// Top rendered row in the log viewport. A single Docker log entry can
     /// occupy multiple rows when wrapping is enabled.
@@ -460,6 +468,8 @@ impl App {
             operations: Vec::new(),
             operations_scroll: 0,
             oom_ids: HashSet::new(),
+            loop_oom_ids: HashSet::new(),
+            oom_checked: HashSet::new(),
             die_events: HashMap::new(),
             logs: VecDeque::new(),
             log_bytes: 0,
@@ -468,6 +478,7 @@ impl App {
             logs_id: None,
             logs_members: Vec::new(),
             logs_handles: Vec::new(),
+            inspect_refresh: None,
             selection_sync_due: None,
             log_scroll: 0,
             log_visual_rows: 0,
@@ -839,8 +850,11 @@ impl App {
                     rows.iter().map(|r| r.id.as_str()).collect();
                 self.stats.retain(|id, _| ids.contains(id.as_str()));
                 self.oom_ids.retain(|id| ids.contains(id.as_str()));
+                self.loop_oom_ids.retain(|id| ids.contains(id.as_str()));
+                self.oom_checked.retain(|id| ids.contains(id.as_str()));
                 self.die_events.retain(|id, _| ids.contains(id.as_str()));
                 self.marked[Panel::Containers as usize].retain(|id| ids.contains(id.as_str()));
+                self.check_exited_for_oom(&rows);
                 self.containers = rows;
                 self.data_revisions[Panel::Containers as usize] =
                     self.data_revisions[Panel::Containers as usize].wrapping_add(1);
@@ -939,7 +953,13 @@ impl App {
                             self.oom_ids.insert(ev.id.clone());
                         }
                         "start" => {
-                            self.oom_ids.remove(&ev.id);
+                            let oomed = self.oom_ids.remove(&ev.id);
+                            self.oom_checked.remove(&ev.id);
+                            if !self.restart_looping(&ev.id, ev.at) {
+                                self.loop_oom_ids.remove(&ev.id);
+                            } else if oomed {
+                                self.loop_oom_ids.insert(ev.id.clone());
+                            }
                         }
                         "die" => {
                             let deaths = self.die_events.entry(ev.id.clone()).or_default();
@@ -950,13 +970,48 @@ impl App {
                         }
                         _ => {}
                     }
+                    if self.inspect_id.as_deref() == Some(ev.id.as_str())
+                        && changes_inspect(&ev.action)
+                    {
+                        self.refresh_inspect(ev.id.clone());
+                    }
                 }
                 self.events.push_back(ev);
                 while self.events.len() > MAX_EVENTS {
                     self.events.pop_front();
                 }
             }
+            AppEvent::OomKilled(id) => {
+                self.oom_ids.insert(id);
+            }
         }
+    }
+
+    /// The list endpoint doesn't report OOM kills and an `oom` event may predate
+    /// this session, so inspect each failed container once.
+    fn check_exited_for_oom(&mut self, rows: &[ContainerRow]) {
+        let unchecked: Vec<String> = rows
+            .iter()
+            .filter(|r| exit_code_from_status(&r.status).is_some_and(|code| code != 0))
+            .filter(|r| !self.oom_checked.contains(&r.id))
+            .map(|r| r.id.clone())
+            .collect();
+        if !unchecked.is_empty() {
+            self.oom_checked.extend(unchecked.iter().cloned());
+            docker::spawn_oom_check(&self.docker, &self.tx, unchecked);
+        }
+    }
+
+    fn refresh_inspect(&mut self, id: String) {
+        if let Some(previous) = self.inspect_refresh.take() {
+            previous.abort();
+        }
+        self.inspect_refresh = Some(docker::spawn_inspect(&self.docker, &self.tx, id));
+    }
+
+    pub fn oom_badge(&self, id: &str, now: i64) -> bool {
+        self.oom_ids.contains(id)
+            || (self.loop_oom_ids.contains(id) && self.restart_looping(id, now))
     }
 
     /// `die` events for this container inside the restart-loop window.
@@ -1932,6 +1987,14 @@ pub fn unix_now() -> i64 {
 }
 
 /// Exit code from a summary status like `Exited (137) 2 hours ago`.
+/// Container events after which an already loaded Info tab is out of date.
+fn changes_inspect(action: &str) -> bool {
+    matches!(
+        action,
+        "start" | "die" | "pause" | "unpause" | "rename" | "update"
+    ) || action.starts_with("health_status")
+}
+
 pub fn exit_code_from_status(status: &str) -> Option<i32> {
     let rest = status.strip_prefix("Exited (")?;
     let end = rest.find(')')?;
@@ -2897,6 +2960,63 @@ mod tests {
         assert!(!app.oom_ids.contains("i1"));
         app.apply(AppEvent::Event(event(3, "container", "start", "c1")));
         assert!(!app.oom_ids.contains("c1"));
+    }
+
+    #[test]
+    fn oom_badge_survives_start_only_while_restart_looping() {
+        let mut app = test_app();
+        let now = unix_now();
+        app.apply(AppEvent::Event(event(now - 3, "container", "oom", "c1")));
+        for at in [now - 30, now - 20, now - 10] {
+            app.apply(AppEvent::Event(event(at, "container", "die", "c1")));
+        }
+        app.apply(AppEvent::Event(event(now, "container", "start", "c1")));
+        assert!(!app.oom_ids.contains("c1"));
+        assert!(app.oom_badge("c1", now));
+        assert!(!app.oom_badge("c1", now + RESTART_LOOP_WINDOW_SECS));
+        let later = now + RESTART_LOOP_WINDOW_SECS;
+        app.apply(AppEvent::Event(event(later, "container", "start", "c1")));
+        assert!(!app.loop_oom_ids.contains("c1"));
+    }
+
+    #[test]
+    fn oom_killed_event_sets_badge_until_start() {
+        let mut app = test_app();
+        app.apply(AppEvent::OomKilled("c1".into()));
+        assert!(app.oom_badge("c1", 1));
+        app.apply(AppEvent::Event(event(2, "container", "start", "c1")));
+        assert!(!app.oom_badge("c1", 2));
+    }
+
+    #[test]
+    fn failed_containers_are_checked_for_oom_once_per_death() {
+        let mut app = test_app();
+        let mut failed = ctr("c1", "c1", RowState::Exited);
+        failed.status = "Exited (137) 2 hours ago".into();
+        let mut clean = ctr("c2", "c2", RowState::Exited);
+        clean.status = "Exited (0) 2 hours ago".into();
+        app.apply(AppEvent::Containers(vec![failed.clone(), clean]));
+        assert!(app.oom_checked.contains("c1"));
+        assert!(!app.oom_checked.contains("c2"));
+        app.apply(AppEvent::Event(event(1, "container", "start", "c1")));
+        assert!(!app.oom_checked.contains("c1"));
+        app.apply(AppEvent::Containers(vec![failed]));
+        assert!(app.oom_checked.contains("c1"));
+        app.apply(AppEvent::Containers(Vec::new()));
+        assert!(!app.oom_checked.contains("c1"));
+    }
+
+    #[test]
+    fn selected_container_state_change_refreshes_inspect() {
+        let mut app = test_app();
+        app.inspect_id = Some("c1".into());
+        app.apply(AppEvent::Event(event(1, "container", "die", "c2")));
+        assert!(app.inspect_refresh.is_none());
+        app.apply(AppEvent::Event(event(2, "container", "exec_start", "c1")));
+        assert!(app.inspect_refresh.is_none());
+        app.apply(AppEvent::Event(event(3, "container", "die", "c1")));
+        assert!(app.inspect_refresh.is_some());
+        assert!(changes_inspect("health_status: unhealthy"));
     }
 
     #[test]

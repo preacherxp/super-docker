@@ -40,8 +40,9 @@ Feature plan for super-docker. Decisions below were agreed on 2026-07-11.
 
 ### Phase 5 — Diagnostics ✅ (core shipped 2026-07-12)
 - [x] Exit code + OOM surfacing: container list shows a red `(137)` badge parsed
-  from the status text, an OOM badge driven by daemon `oom` events (cleared on
-  `start`), and `OOM killed` in the Info tab
+  from the status text, an OOM badge driven by daemon `oom` events and a one-time
+  inspect of failed containers (cleared on `start`, unless the container is in a
+  restart loop), and `OOM killed` in the Info tab
 - [x] Restart-loop detection: `↻loop` badge when a container logs ≥3 `die`
   events within 5 minutes (derived from the events buffer, not `RestartCount`)
 - [x] Events overlay: `E` opens a scrollable 500-entry history of daemon events

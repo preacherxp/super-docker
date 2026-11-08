@@ -327,7 +327,7 @@ fn container_badges(app: &App, c: &ContainerRow, now: i64) -> Vec<Span<'static>>
             Style::default().fg(DANGER).bold(),
         ));
     }
-    if app.oom_ids.contains(&c.id) {
+    if app.oom_badge(&c.id, now) {
         spans.push(Span::styled(" OOM", Style::default().fg(DANGER).bold()));
     }
     if app.restart_looping(&c.id, now) {

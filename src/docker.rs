@@ -1092,6 +1092,29 @@ pub fn spawn_inspect(docker: &Docker, tx: &AppSender, id: String) -> TaskHandle 
     handle
 }
 
+pub fn spawn_oom_check(docker: &Docker, tx: &AppSender, ids: Vec<String>) {
+    let docker = docker.clone();
+    let tx = tx.clone();
+    thread::spawn(move || {
+        for id in ids {
+            let Ok(d) = docker.get_json(&format!("/containers/{id}/json")) else {
+                continue;
+            };
+            if oom_killed(&d) && tx.send(AppEvent::OomKilled(id)).is_err() {
+                return;
+            }
+        }
+    });
+}
+
+fn oom_killed(inspect: &Value) -> bool {
+    inspect
+        .get("State")
+        .and_then(|state| state.get("OOMKilled"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 // --------------------------------------------------------------- actions
 
 #[derive(Debug, Clone, Copy)]
@@ -1417,6 +1440,15 @@ pub fn prune_volumes(docker: &Docker, tx: &AppSender) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oom_killed_reads_state_and_defaults_to_false() {
+        let parsed = |text: &str| oom_killed(&json::parse(text).unwrap());
+        assert!(parsed(r#"{"State":{"OOMKilled":true}}"#));
+        assert!(!parsed(r#"{"State":{"OOMKilled":false}}"#));
+        assert!(!parsed(r#"{"State":{}}"#));
+        assert!(!parsed("{}"));
+    }
 
     #[test]
     fn refresh_set_coalesces_every_resource_kind() {
