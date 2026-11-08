@@ -226,14 +226,6 @@ button[hidden],
   font-weight: 500;
   color: var(--accent);
 }
-.byline {
-  display: block;
-  color: #87918b;
-  font-size: 12px;
-  font-weight: 400;
-  letter-spacing: 0.5px;
-  margin-top: 4px;
-}
 .site-header nav {
   display: flex;
   gap: 30px;
@@ -825,12 +817,12 @@ code {
   gap: 30px;
   align-items: center;
 }
-.purecode {
+.footer-brand {
   font: 600 22px var(--mono);
   letter-spacing: -0.025em;
   color: #fafafa;
 }
-.purecode span {
+.footer-brand span {
   color: #606060;
 }
 .site-footer p {
