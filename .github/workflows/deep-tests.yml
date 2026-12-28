@@ -18,9 +18,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
-      - uses: taiki-e/install-action@cargo-fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
       - name: Fuzz ${{ matrix.target }} for 60 seconds
-        run: cargo fuzz --fuzz-dir fuzz run ${{ matrix.target }} -- -max_total_time=60
+        # The prebuilt cargo-fuzz defaults to its own musl target, which sanitizers do not support.
+        run: cargo fuzz run --target x86_64-unknown-linux-gnu ${{ matrix.target }} -- -max_total_time=60
 
   mutations:
     runs-on: ubuntu-latest
@@ -30,7 +33,10 @@ jobs:
       - uses: taiki-e/install-action@cargo-mutants
       - name: Verify high-value parser and state modules detect mutations
         continue-on-error: true
-        run: cargo mutants --timeout 120 --in-place --file src/json.rs --file src/http.rs --file src/app.rs
+        # Some mutants loop while allocating; without a limit they exhaust the runner's memory and kill it.
+        run: |
+          ulimit -v 4194304
+          cargo mutants --timeout 120 --in-place --file src/json.rs --file src/http.rs --file src/app.rs
       - name: Upload mutation report
         if: always()
         uses: actions/upload-artifact@v4

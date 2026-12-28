@@ -51,8 +51,8 @@ defensively and supplemented by weekly fuzzing and mutation testing.
 Run fuzzers manually with nightly Rust and `cargo-fuzz`:
 
 ```sh
-cargo fuzz --fuzz-dir fuzz run json
-cargo fuzz --fuzz-dir fuzz run log_ingest
+cargo fuzz run json
+cargo fuzz run log_ingest
 ```
 
 Benchmarks report three representative hot paths: parsing a 1,000-object
